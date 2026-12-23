@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swing Grove VR</title>
+<style>
+body{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:#8fd0e8}
+#ui{position:fixed;left:16px;bottom:16px;right:16px;max-width:360px;background:#173b2f;color:#fff;padding:16px;border-radius:12px}
+h1{margin:0 0 6px;font-size:22px}p{margin:0 0 12px;line-height:1.4}
+button{font:inherit;font-weight:700;padding:10px 20px;border:0;border-radius:8px;background:#ffcf4a;color:#1b1b1b}
+button:disabled{opacity:.6}
+</style>
+</head>
+<body>
+<div id="ui">
+<h1>Swing Grove</h1>
+<p>Find all 10 bananas as fast as you can. Push off the ground and walls with your hands to move. Right stick turns. Red mushrooms bounce you.</p>
+<button id="enter" disabled>Checking for VR</button>
+</div>
+<script>onerror=m=>{document.querySelector('#ui p').textContent='Error: '+m};</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const V=()=>new THREE.Vector3(), UP=new THREE.Vector3(0,1,0);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x8fd0e8);
+scene.fog=new THREE.Fog(0x8fd0e8,25,60);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.05,100);
+const renderer=new THREE.WebGLRenderer({antialias:true,xrCompatible:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff,0x446644,.9));
+const sun=new THREE.DirectionalLight(0xffffff,.5); sun.position.set(5,10,3); scene.add(sun);
+
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+const solids=[];
+// Solid box: centre x,y,z and size w,h,d
+function box(x,y,z,w,h,d,c){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c));
+  m.position.set(x,y,z); scene.add(m);
+  solids.push(new THREE.Box3().setFromObject(m));
+}
+// Test map
+box(0,-2.5,0,30,5,30,0x5a9a48);                     // ground
+[[0,-15,30,1],[0,15,30,1],[-15,0,1,30],[15,0,1,30]]
+  .forEach(a=>box(a[0],2,a[1],a[2],4,a[3],0x6b6f7a)); // walls
+[.5,1,1.5,2].forEach((h,i)=>box(-4+i*1.5,h/2,-5,1.4,h,1.4,0xb58a57)); // steps
+box(4,1,-6,3,2,3,0x9a6b42);                          // platform
+box(8,1.5,-6,2,3,2,0x9a6b42);
+box(-7,2,2,.6,4,6,0xc9784a);                         // climbing wall
+[[6,4],[-4,7],[9,-1],[-10,-8],[2,10]].forEach(p=>{
+  box(p[0],2,p[1],.7,4,.7,0x70492c);                 // trunk
+  box(p[0],4.4,p[1],2.4,.8,2.4,0x2f7d46);            // leaves
+});
+
+// Simple ape model
+function ball(parent,r,c,x,y,z,sx=1,sy=1,sz=1){
+  const m=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),mat(c));
+  m.position.set(x,y,z); m.scale.set(sx,sy,sz); parent.add(m); return m;
+}
+const FUR=0x7a4fc0, SKIN=0xf0c59a;
+const ape=new THREE.Group();
+ball(ape,.35,FUR,0,.7,0,1,1.2,.85);                  // body
+ball(ape,.25,FUR,0,1.28,0);                          // head
+ball(ape,.15,SKIN,0,1.22,.18,1.2,.8,.8);             // muzzle
+[-1,1].forEach(s=>{
+  ball(ape,.04,0x111111,s*.09,1.35,.22);             // eye
+  ball(ape,.09,SKIN,s*.26,1.34,0,.5,1,1);            // ear
+  ball(ape,.12,FUR,s*.42,.62,0,1,2.8,1).rotation.z=s*.25; // arm
+  ball(ape,.13,SKIN,s*.52,.28,.05);                  // hand
+  ball(ape,.13,FUR,s*.18,.22,0,1,1.6,1);             // leg
+});
+ape.position.set(0,0,-3); scene.add(ape);
+
+const hands={};
+['left','right'].forEach(side=>{
+  const mesh=new THREE.Group();
+  ball(mesh,.09,SKIN,0,0,0,1,.8,1.2); ball(mesh,.07,FUR,0,0,.11);
+  mesh.visible=false; scene.add(mesh);
+  hands[side]={mesh,stuck:false,anchor:V(),normal:V()};
+});
+
+// Returns a pushed-out position if a sphere overlaps the map, else null
+function pushOut(point,r){
+  const p=point.clone(), c=V(); let hit=false;
+  for(const b of solids){
+    b.clampPoint(p,c);
+    const d=p.distanceTo(c);
+    if(d>=r) continue;
+    hit=true;
+    if(d>1e-6){ p.sub(c).multiplyScalar(r/d).add(c); continue; }
+    let best=Infinity, axis='y', to=0; // centre is inside the box
+    for(const a of ['x','y','z']){
+      if(p[a]-b.min[a]<best){best=p[a]-b.min[a];axis=a;to=b.min[a]-r;}
+      if(b.max[a]-p[a]<best){best=b.max[a]-p[a];axis=a;to=b.max[a]+r;}
+    }
+    p[axis]=to;
+  }
+  return hit?p:null;
+}
+
+// ---- Banana hunt ----
+let audio=null;
+function beep(f,to,len){
+  if(!audio) return;
+  const o=audio.createOscillator(), g=audio.createGain(), t=audio.currentTime;
+  o.frequency.setValueAtTime(f,t); o.frequency.exponentialRampToValueAtTime(to,t+len);
+  g.gain.setValueAtTime(.15,t); g.gain.exponentialRampToValueAtTime(.001,t+len);
+  o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t+len);
+}
+
+const bananaGeo=new THREE.TorusGeometry(.2,.065,8,16,Math.PI*.8);
+const bananas=[
+  [0,1,-6.8],[.5,2.6,-5],[4,2.7,-6],[8,3.7,-6],[-7,4.7,2],   // ground, steps, platforms, climbing wall
+  [6,5.5,4],[-10,5.5,-8],                                    // treetops
+  [9,1,8],[-12,1,11],[12,6.5,-12]                            // corners and high above a mushroom
+].map(p=>{
+  const m=new THREE.Mesh(bananaGeo,new THREE.MeshLambertMaterial({color:0xffe135,emissive:0x665200}));
+  m.position.set(...p); m.rotation.z=Math.PI*1.1; scene.add(m); return m;
+});
+
+// Bounce mushrooms
+const pads=[[12,-12],[-3,10]].map(([x,z])=>{
+  const stem=new THREE.Mesh(new THREE.CylinderGeometry(.35,.45,.3,16),mat(0xf3e6c8));
+  stem.position.set(x,.15,z);
+  const cap=new THREE.Mesh(new THREE.SphereGeometry(1.1,24,12,0,Math.PI*2,0,Math.PI/2),mat(0xe0463c));
+  cap.position.set(x,.25,z); cap.scale.y=.3; scene.add(stem,cap);
+  return {x,z};
+});
+
+// Scoreboard, shown on a sign and above your left hand
+const canvas=document.createElement('canvas'); canvas.width=512; canvas.height=256;
+const ink=canvas.getContext('2d'), boardTex=new THREE.CanvasTexture(canvas);
+const boardMat=new THREE.MeshBasicMaterial({map:boardTex});
+const sign=new THREE.Mesh(new THREE.PlaneGeometry(4,2),boardMat);
+sign.position.set(0,3,-9); scene.add(sign);
+const wrist=new THREE.Mesh(new THREE.PlaneGeometry(.16,.08),boardMat);
+wrist.position.set(0,.13,.05); wrist.rotation.x=-.8; hands.left.mesh.add(wrist);
+
+let got=0, time0=0, done=false, hop=0, best=null, drawn='';
+try{ best=Number(localStorage.getItem('swingGroveBest'))||null; }catch(e){}
+function draw(){
+  const lines=[done?'All found!':'Bananas '+got+' / '+bananas.length,
+    time0.toFixed(1)+' s', best?'Best '+best.toFixed(1)+' s':'No best time yet'];
+  if(lines.join()===drawn) return;
+  drawn=lines.join();
+  ink.fillStyle='#173b2f'; ink.fillRect(0,0,512,256);
+  ink.textAlign='center'; ink.fillStyle='#ffcf4a'; ink.font='bold 62px system-ui';
+  ink.fillText(lines[0],256,82);
+  ink.fillStyle='#fff'; ink.fillText(lines[1],256,162);
+  ink.font='36px system-ui'; ink.fillText(lines[2],256,222);
+  boardTex.needsUpdate=true;
+}
+function restart(){
+  got=0; time0=0; done=false; hop=0;
+  bananas.forEach(b=>b.visible=true); draw();
+}
+let rest=0;
+function play(dt,head){
+  if(done){ if((rest-=dt)<=0) restart(); return; }
+  time0+=dt;
+  const points=[head,head.clone().setY(head.y-.35)];
+  for(const h of Object.values(hands)) if(h.mesh.visible) points.push(h.mesh.position);
+  for(const b of bananas){
+    if(b.visible&&points.some(p=>p.distanceTo(b.position)<.55)){
+      b.visible=false; got++; beep(600,1200,.15);
+    }
+  }
+  if(got===bananas.length){
+    done=true; rest=10; beep(400,1600,.7);
+    if(!best||time0<best){
+      best=time0;
+      try{ localStorage.setItem('swingGroveBest',best); }catch(e){}
+    }
+  }
+  // Mushrooms launch you when your body lands on them
+  if(hop<=0&&vel.y<=.5&&head.y-.57<.6&&pads.some(p=>Math.hypot(head.x-p.x,head.z-p.z)<1.1)){
+    vel.y=10.5; hop=.3; history.length=0; wasTouching=false;
+    hands.left.stuck=hands.right.stuck=false; beep(150,500,.3);
+  }
+  draw();
+}
+draw();
+
+const vel=V(), history=[];
+let yaw=0, wasTouching=false, turned=false, last=null;
+const world=p=>V().set(p.x,p.y,p.z).applyAxisAngle(UP,yaw).add(rig.position);
+
+function move(frame,dt){
+  const ref=renderer.xr.getReferenceSpace();
+  const pose=frame.getViewerPose(ref);
+  if(!pose) return;
+  if(!wasTouching) vel.y-=9.8*dt;
+  rig.position.addScaledVector(vel,dt);
+
+  // Head and body collision
+  for(const [drop,r] of [[0,.18],[.35,.22]]){
+    const p=world(pose.transform.position); p.y-=drop;
+    const q=pushOut(p,r);
+    if(q){
+      const fix=q.sub(p); rig.position.add(fix);
+      const n=fix.normalize(), into=vel.dot(n);
+      if(into<0) vel.addScaledVector(n,-into);
+    }
+  }
+
+  const total=V(); let count=0;
+  for(const src of frame.session.inputSources){
+    const h=hands[src.handedness];
+    if(!h||!src.gripSpace) continue;
+    const gp=frame.getPose(src.gripSpace,ref);
+    if(!gp) continue;
+    const t=world(gp.transform.position);
+    // Let go when the hand lifts away from the surface
+    if(h.stuck && t.clone().sub(h.anchor).dot(h.normal)>.006) h.stuck=false;
+    else if(!h.stuck&&hop<=0){
+      const q=pushOut(t,.08);
+      if(q){ h.stuck=true; h.anchor.copy(q); h.normal.copy(q).sub(t).normalize();
+        src.gamepad?.hapticActuators?.[0]?.pulse(.4,30);
+      }
+    }
+    if(h.stuck){ total.add(h.anchor).sub(t); count++; }
+    h.mesh.visible=true;
+    h.mesh.position.copy(h.stuck?h.anchor:t);
+    const o=gp.transform.orientation;
+    h.mesh.quaternion.setFromAxisAngle(UP,yaw).multiply(new THREE.Quaternion(o.x,o.y,o.z,o.w));
+
+    // Snap turn around the head
+    if(src.handedness==='right'&&src.gamepad){
+      const x=src.gamepad.axes[2]||0;
+      if(Math.abs(x)>.7&&!turned){
+        const a=-Math.sign(x)*Math.PI/6, head=world(pose.transform.position);
+        rig.position.sub(head).applyAxisAngle(UP,a).add(head);
+        yaw+=a; rig.rotation.y=yaw; vel.applyAxisAngle(UP,a);
+        hands.left.stuck=hands.right.stuck=false; turned=true;
+      }
+      if(Math.abs(x)<.3) turned=false;
+    }
+  }
+
+  if(count){
+    total.divideScalar(count); rig.position.add(total);
+    history.push(total.clone().divideScalar(dt));
+    if(history.length>6) history.shift();
+    vel.set(0,0,0);
+  } else if(wasTouching){
+    // Launch using the recent pushing speed
+    vel.set(0,0,0);
+    history.forEach(v=>vel.add(v));
+    vel.divideScalar(history.length||1).multiplyScalar(1.2).clampLength(0,7);
+    history.length=0;
+  }
+  wasTouching=count>0;
+  hop-=dt;
+  play(dt,world(pose.transform.position));
+  if(rig.position.y<-8){ rig.position.set(0,0,0); vel.set(0,0,0); }
+}
+
+// ---- Living monkeys ----
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const ballGeo=new THREE.SphereGeometry(1,8,6);
+const skin=mat(SKIN), grey=mat(0x777777);
+const tribes=[{name:'Purple',x:-9,z:9,fur:mat(FUR)},{name:'Orange',x:10,z:8,fur:mat(0xe07a2f)}];
+const STAGES=['Wild','Campfire','Village','Farmers'];
+let monkeys=[], food=[], born=0, died=0, empty=0, tick=0;
+
+function prop(geo,c,x,y,z){
+  const m=new THREE.Mesh(geo,mat(c)); m.position.set(x,y,z); scene.add(m); return m;
+}
+function fruit(x,z,farm){
+  const m=prop(ballGeo,farm?0xffa52b:0xd8344a,x,.2,z); m.scale.set(.18,.18,.18);
+  food.push({m,wait:0});
+}
+for(let i=0;i<22;i++) fruit(rnd(-13,13),rnd(-3,13));
+
+function monkey(t,wit){
+  const g=new THREE.Group();
+  const part=(m,r,x,y,z,sy=1)=>{
+    const p=new THREE.Mesh(ballGeo,m); p.scale.set(r,r*sy,r); p.position.set(x,y,z); g.add(p); return p;
+  };
+  const fur=[part(t.fur,.22,0,.35,0,1.2),part(t.fur,.17,0,.73,0)];
+  part(skin,.1,0,.7,.12);
+  g.position.set(t.x+rnd(-3,3),0,t.z+rnd(-3,3)); scene.add(g);
+  monkeys.push({g,fur,t,wit,iq:wit*.5+Math.min(t.know,100)*.003,energy:rnd(70,100),
+    age:0,life:rnd(100,180),dir:rnd(0,7),dead:0,wood:false,rest:rnd(10,30)});
+}
+function genesis(){
+  for(const t of tribes){
+    (t.things||[]).forEach(m=>scene.remove(m));
+    Object.assign(t,{know:0,stage:0,wood:0,huts:0,things:[]});
+  }
+  for(let i=0;i<20;i++) monkey(tribes[i%2],rnd(0,.1));
+}
+function advance(t){
+  if(t.stage===0&&t.know>=15){ // campfire
+    t.stage=1; t.things.push(prop(new THREE.ConeGeometry(.35,.8,8),0xff7a1a,t.x,.4,t.z));
+  } else if(t.stage===1&&t.know>=45) t.stage=2;
+  else if(t.stage===2&&t.know>=90&&t.huts>=2){
+    t.stage=3;
+    for(let i=0;i<5;i++){
+      fruit(t.x-2+i,t.z+3.5,true); t.things.push(food[food.length-1].m);
+    }
+  }
+}
+function hut(t){
+  const a=t.huts++*Math.PI/3, x=t.x+Math.cos(a)*2.4, z=t.z+Math.sin(a)*2.4;
+  t.things.push(prop(new THREE.CylinderGeometry(.55,.55,.8,8),0xa9773f,x,.4,z),
+    prop(new THREE.ConeGeometry(.8,.7,8),0xd9b45a,x,1.15,z));
+}
+const trunks=[[6,4],[-4,7],[9,-1],[-10,-8],[2,10]];
+const near=(list,p,x,z)=>list.reduce((a,b)=>Math.hypot(x(b)-p.x,z(b)-p.z)<Math.hypot(x(a)-p.x,z(a)-p.z)?b:a);
+
+function live(dt){
+  food=food.filter(f=>f.m.parent);
+  for(const f of food) if(f.wait>0&&(f.wait-=dt)<=0) f.m.visible=true;
+  for(const m of monkeys){
+    const p=m.g.position, t=m.t;
+    if(m.dead){ m.dead+=dt; p.y-=dt*.1; continue; }
+    m.age+=dt; m.rest-=dt; m.energy-=dt*1.6;
+    if(m.energy<=0||m.age>m.life){
+      m.dead=dt; died++; m.g.rotation.z=Math.PI/2; p.y=.2;
+      m.fur.forEach(f=>f.material=grey); continue;
+    }
+    // Decide where to go. Low intelligence means short sight and random wandering.
+    let goal=null, fr=null;
+    if(m.energy<75){
+      const seen=food.filter(f=>f.m.visible);
+      if(seen.length){
+        fr=near(seen,p,f=>f.m.position.x,f=>f.m.position.z);
+        if(p.distanceTo(fr.m.position)<1.5+m.iq*18) goal=fr.m.position;
+      }
+    } else if(t.stage>=2&&t.huts<6){
+      if(m.wood) goal={x:t.x,z:t.z};
+      else { const tr=near(trunks,p,a=>a[0],a=>a[1]); goal={x:tr[0],z:tr[1]}; }
+    } else if(t.stage>=1) goal={x:t.x,z:t.z};
+
+    if(goal) m.dir=Math.atan2(goal.x-p.x,goal.z-p.z)+rnd(-1,1)*(1-m.iq);
+    else m.dir+=rnd(-4,4)*dt;
+    const speed=(.9+m.iq)*dt;
+    p.x+=Math.sin(m.dir)*speed; p.z+=Math.cos(m.dir)*speed;
+    const q=pushOut(V().set(p.x,.3,p.z),.25);
+    if(q){ // smart monkeys slide around, stupid ones turn any old way
+      p.x=q.x; p.z=q.z; m.dir+=m.iq>.4?1.6:rnd(0,6);
+    }
+    m.g.rotation.y=m.dir;
+    p.y=Math.abs(Math.sin(m.age*8))*.1;
+    const size=Math.min(1,.5+m.age/40); m.g.scale.set(size,size,size);
+
+    if(fr&&Math.hypot(p.x-fr.m.position.x,p.z-fr.m.position.z)<.6){
+      fr.m.visible=false; fr.wait=5; m.energy=Math.min(100,m.energy+40);
+      m.iq=Math.min(1,m.iq+.04); t.know+=.4;
+    }
+    if(t.stage>=2){
+      if(!m.wood&&trunks.some(a=>Math.hypot(a[0]-p.x,a[1]-p.z)<1)) m.wood=true;
+      else if(m.wood&&Math.hypot(t.x-p.x,t.z-p.z)<1){
+        m.wood=false; t.know+=1;
+        if(++t.wood>=4&&t.huts<6){ t.wood=0; hut(t); }
+      }
+    }
+    // Learn from smarter tribe mates
+    for(const o of monkeys)
+      if(o!==m&&!o.dead&&o.t===t&&o.iq>m.iq&&p.distanceTo(o.g.position)<2) m.iq+=(o.iq-m.iq)*.05*dt;
+    // Babies inherit their parent's wits, with a small mutation
+    if(m.energy>70&&m.age>25&&m.rest<=0&&monkeys.length<40){
+      m.rest=rnd(25,45); m.energy-=20; born++;
+      monkey(t,Math.max(0,Math.min(1,m.wit+rnd(-.04,.1))));
+    }
+    advance(t);
+  }
+  monkeys=monkeys.filter(m=>m.dead<4||(scene.remove(m.g),false));
+  if(!monkeys.length&&(empty+=dt)>8){ empty=0; genesis(); }
+  if((tick-=dt)<=0){ tick=1; report(); }
+}
+const board2=document.createElement('canvas'); board2.width=512; board2.height=256;
+const ink2=board2.getContext('2d'), tex2=new THREE.CanvasTexture(board2);
+const sign2=new THREE.Mesh(new THREE.PlaneGeometry(4,2),new THREE.MeshBasicMaterial({map:tex2}));
+sign2.position.set(5,3.2,-9); scene.add(sign2);
+function report(){
+  const alive=monkeys.filter(m=>!m.dead);
+  const iq=alive.reduce((s,m)=>s+m.iq,0)/(alive.length||1);
+  ink2.fillStyle='#173b2f'; ink2.fillRect(0,0,512,256);
+  ink2.fillStyle='#fff'; ink2.font='30px system-ui'; ink2.textAlign='center';
+  [`Monkeys ${alive.length}  Born ${born}  Died ${died}`,
+   `Average smarts ${Math.round(iq*100)}%`,
+   ...tribes.map(t=>`${t.name}: ${STAGES[t.stage]}, ${alive.filter(m=>m.t===t).length} alive, ${t.huts} huts`)
+  ].forEach((l,i)=>ink2.fillText(l,256,55+i*55));
+  tex2.needsUpdate=true;
+}
+genesis(); report();
+
+renderer.setAnimationLoop((time,frame)=>{
+  const dt=last===null?.014:Math.min((time-last)/1000,.033);
+  last=time;
+  if(frame&&dt>0) move(frame,dt);
+  else if(!renderer.xr.isPresenting){ // flat-screen preview
+    const a=time*.00015;
+    camera.position.set(Math.sin(a)*7,4,Math.cos(a)*7-3);
+    camera.lookAt(0,.8,-3);
+  }
+  for(const b of bananas) b.rotation.y=time*.002;
+  if(dt>0) live(dt);
+  renderer.render(scene,camera);
+});
+
+const btn=document.getElementById('enter'), ui=document.getElementById('ui');
+function unavailable(){ btn.textContent='VR not available here'; }
+if(navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
+  if(!ok) return unavailable();
+  btn.disabled=false; btn.textContent='Enter VR';
+}).catch(unavailable);
+else unavailable();
+
+btn.onclick=async()=>{
+  audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+  audio.resume();
+  try{
+    const s=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    camera.position.set(0,0,0); camera.quaternion.identity();
+    rig.position.set(0,0,0); rig.rotation.y=yaw=0; vel.set(0,0,0);
+    hands.left.stuck=hands.right.stuck=wasTouching=false;
+    restart();
+    s.addEventListener('end',()=>{ui.hidden=false;});
+    await renderer.xr.setSession(s);
+    ui.hidden=true;
+  }catch(e){ btn.textContent='Try again'; ui.querySelector('p').textContent='VR error: '+e.name+', '+e.message; }
+};
+addEventListener('resize',()=>{
+  if(renderer.xr.isPresenting) return;
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
